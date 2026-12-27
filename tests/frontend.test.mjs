@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 import { activate } from '../src/main.mjs';
 
 function fixture(t, initialRoute = '/chat/chat_a') {
-  const dom = new JSDOM(`<main data-attachment-composer><form><div data-file-path-input data-empty="false">Teach me about topology</div><button type="button" data-testid="attach-files" aria-expanded="true">Attach files</button></form></main>
+  const dom = new JSDOM(`<main data-attachment-composer><form><div data-file-path-input contenteditable="true" data-empty="false">Teach me about topology</div><button type="button" data-testid="attach-files" aria-expanded="true">Attach files</button></form></main>
     <div data-testid="attachment-popup" role="menu"><button role="menuitem">Files</button><button role="menuitem">Folder</button></div>`, { url: 'https://localhost/' });
   const { window } = dom;
   const previous = { document: globalThis.document, MutationObserver: globalThis.MutationObserver, window: globalThis.window };
@@ -12,8 +12,9 @@ function fixture(t, initialRoute = '/chat/chat_a') {
   globalThis.document = window.document;
   globalThis.MutationObserver = window.MutationObserver;
   let route = initialRoute;
-  let definition, accepted, rows, closeDialog;
+  let definition, accepted, rows, closeDialog, dialogOpener;
   let calls = 0;
+  let actions = [];
   const controller = new AbortController();
   const input = { type: 'text', content: { text: 'Teach me about topology `/home/me/notes.pdf`', images: [] } };
   const paths = ['/home/me/Wikipedia - Topology (13).md', '/home/me/v`2/Wikipedia - Manifold (14).md'];
@@ -27,15 +28,52 @@ function fixture(t, initialRoute = '/chat/chat_a') {
       openDialog(props) {
         const content = document.createElement('div');
         document.body.append(content);
-        const disposeRows = props.content(content, controller.signal);
-        const dispose = () => { disposeRows(); content.remove(); };
+        dialogOpener = document.activeElement;
+        const disposeContent = props.content(content, controller.signal);
+        let disposed = false;
+        const dispose = () => {
+          if (disposed) return;
+          disposed = true;
+          disposeContent?.();
+          content.remove();
+          if (dialogOpener && dialogOpener.isConnected && typeof dialogOpener.focus === 'function') dialogOpener.focus();
+        };
         closeDialog = () => { props.onClose(); dispose(); };
         return { dispose };
       },
-      mountSettingsRows(_, schema) {
-        rows = schema.rows;
-        return { update(value) { rows = value.rows; }, dispose() { rows = undefined; } };
+      mountSettingsRows(container, schema) {
+        let current = schema;
+        const buttons = new Map();
+        const render = () => {
+          rows = current.rows;
+          const ordered = [];
+          for (const row of current.rows) {
+            let button = buttons.get(row.key);
+            if (!button) {
+              button = document.createElement('button');
+              button.type = 'button';
+              button.dataset.rowKey = row.key;
+              button.addEventListener('click', () => {
+                const now = current.rows.find(entry => entry.key === row.key);
+                if (!now || now.disabled) return;
+                if (now.type === 'toggle') now.onChange(!now.value);
+              });
+              buttons.set(row.key, button);
+            }
+            button.disabled = Boolean(row.disabled);
+            button.textContent = row.label;
+            ordered.push(button);
+          }
+          const children = [...container.children];
+          if (children.length !== ordered.length || children.some((child, index) => child !== ordered[index])) container.replaceChildren(...ordered);
+        };
+        render();
+        return { update(value) { current = value; render(); }, dispose() { rows = undefined; container.replaceChildren(); buttons.clear(); } };
       },
+    },
+    registerAction(action) {
+      actions.push(action);
+      return () => { actions = actions.filter(item => item !== action); };
     },
     registerSubmissionInterceptor(value) { definition = value; return () => { definition = undefined; }; },
     async call(operation, payload) {
@@ -53,12 +91,20 @@ function fixture(t, initialRoute = '/chat/chat_a') {
     cleanup() { cleanup(); },
     reactivate() { cleanup(); cleanup = activate(context); },
     get option() { return document.querySelector('.lh-wikipedia-menu-item'); },
+    get actions() { return actions; },
+    action(id = 'open-options') { return actions.find(action => action.id === id); },
+    runAction(id = 'open-options') {
+      return this.action(id)?.run({ placement: 'keyboard', surface: 'app', pathname: route });
+    },
     open() { this.option.click(); },
     close() { closeDialog(); },
     arm() { this.open(); this.row('enabled').onChange(true); this.close(); },
     row(key) { return rows?.find(row => row.key === key); },
+    button(key) { return document.querySelector(`button[data-row-key="${key}"]`); },
     get anchor() { return document.querySelector('button[data-testid="attach-files"]'); },
+    get inputField() { return document.querySelector('[data-file-path-input]'); },
     get calls() { return calls; },
+    get opener() { return dialogOpener; },
     accept() { accepted(); },
     setRoute(next) { route = next; },
   };
@@ -129,4 +175,108 @@ test('an unrelated existing chat cannot consume an armed opening', async t => {
   f.setRoute('/chat/chat_a');
   assert.equal(await f.turn('chat_a', [{ role: 'assistant' }]), undefined);
   assert.equal(f.calls, 0);
+});
+
+test('the app-wide action opens keyboard options and returns focus to the active composer field', t => {
+  const f = fixture(t);
+  const action = f.action();
+  assert.ok(action);
+  assert.equal(action.name, 'Wikipedia options');
+  assert.deepEqual(action.shortcut, { scope: 'app', defaultBinding: 'alt+shift+w' });
+  f.anchor.setAttribute('aria-expanded', 'false');
+  f.inputField.focus();
+  assert.equal(document.activeElement, f.inputField);
+  f.runAction();
+  assert.ok(f.row('enabled'));
+  assert.equal(f.row('enabled').value, false);
+  assert.equal(f.opener, f.inputField);
+  assert.equal(document.activeElement, f.button('enabled'));
+  f.close();
+  assert.equal(document.activeElement, f.inputField);
+  assert.ok(f.option, 'the paperclip menu integration is preserved');
+});
+
+test('the action seeds the paperclip as opener when body had focus', t => {
+  const f = fixture(t);
+  f.anchor.setAttribute('aria-expanded', 'false');
+  assert.equal(document.activeElement, document.body);
+  f.runAction();
+  assert.equal(f.opener, f.anchor);
+  f.close();
+  assert.equal(document.activeElement, f.anchor);
+});
+
+test('the action still opens options on a plugin view without a composer', t => {
+  const f = fixture(t, '/plugins/learnharness-wikipedia/demo');
+  document.querySelector('[data-attachment-composer]').remove();
+  document.querySelector('[data-testid="attachment-popup"]').remove();
+  f.runAction();
+  assert.ok(f.row('enabled'));
+  assert.equal(f.row('enabled').value, false);
+  assert.equal(document.activeElement, f.button('enabled'));
+  f.close();
+});
+
+test('the options dialog moves focus with arrows and leaves Enter/Space to native controls', t => {
+  const f = fixture(t);
+  f.open();
+  const enabled = f.button('enabled');
+  assert.equal(document.activeElement, enabled);
+
+  const send = key => {
+    const event = new f.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    document.activeElement.dispatchEvent(event);
+    return event;
+  };
+
+  // While off, only the Enable switch is an enabled control.
+  const blocked = send('ArrowDown');
+  assert.equal(blocked.defaultPrevented, true);
+  assert.equal(document.activeElement, enabled);
+
+  f.row('enabled').onChange(true);
+  assert.ok(!f.button('min').disabled);
+  f.button('enabled').focus();
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('min'));
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('max'));
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('perSearch'));
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('split'));
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('enabled'));
+  send('ArrowUp');
+  assert.equal(document.activeElement, f.button('split'));
+  send('Home');
+  assert.equal(document.activeElement, f.button('enabled'));
+  send('End');
+  assert.equal(document.activeElement, f.button('split'));
+
+  const enter = send('Enter');
+  assert.equal(enter.defaultPrevented, false);
+  const space = send(' ');
+  assert.equal(space.defaultPrevented, false);
+
+  const altDown = new f.window.KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true });
+  f.button('enabled').focus();
+  f.button('enabled').dispatchEvent(altDown);
+  assert.equal(altDown.defaultPrevented, false);
+  assert.equal(document.activeElement, f.button('enabled'));
+});
+
+test('arming through the keyboard action preserves the next-message attachment round trip', async t => {
+  const f = fixture(t);
+  f.anchor.setAttribute('aria-expanded', 'false');
+  f.inputField.focus();
+  f.runAction();
+  f.row('enabled').onChange(true);
+  f.close();
+  assert.ok(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'));
+  const prepared = await f.turn();
+  assert.equal(prepared.content.text, `${f.input.content.text}\n\n\`${f.paths[0]}\`\n\`\`${f.paths[1]}\`\``);
+  assert.equal(f.calls, 1);
+  f.accept();
+  assert.equal(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'), false);
 });
