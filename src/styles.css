@@ -42,11 +42,16 @@ button[data-learnharness-wikipedia-armed] {
   box-shadow: inset 0 -2px 0 var(--primary);
 }
 
+.lh-wikipedia-options-unavailable,
 .lh-wikipedia-options-hint {
   margin: .75rem 0 0;
   font-size: .75rem;
   line-height: 1rem;
   color: var(--muted-foreground);
+}
+
+.lh-wikipedia-options-unavailable {
+  margin: 0 0 .75rem;
 }
 
 .lh-wikipedia-options button:focus-visible {

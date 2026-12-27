@@ -1,5 +1,6 @@
 // LearnHarness 0.7.0 compatibility adapter: the public SDK has no paperclip
-// contribution point. Only the menu widget uses host DOM selectors.
+// contribution point. Host DOM selectors are confined to the desktop
+// paperclip/composer compatibility adapter and its opener lookup.
 const ANCHOR = 'button[data-testid="attach-files"]';
 const MENU = '[data-testid="attachment-popup"][role="menu"]';
 const COMPOSER = '[data-attachment-composer]';
@@ -10,6 +11,8 @@ const SETTINGS_KEY = 'learnharness-wikipedia.preferences';
 const COUNTS = Array.from({ length: 10 }, (_, index) => index + 1);
 const ARTICLE_COUNTS = COUNTS.slice(0, 5);
 const OPTIONS_NAV_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Home', 'End']);
+const OPTIONS_CONTROL_SELECTOR = 'button, input, select, textarea, [role="switch"], [role="combobox"]';
+const INTERACTIVE_CONTROL_SELECTOR = `${OPTIONS_CONTROL_SELECTOR}, a[href], [role="button"], [role="menuitem"]`;
 
 function readPreferences() {
   try {
@@ -43,12 +46,40 @@ function quotePath(path) {
   return `${fence}${pad}${path}${pad}${fence}`;
 }
 
+function isInteractiveControl(element) {
+  return !!element && typeof element.matches === 'function' && element.matches(INTERACTIVE_CONTROL_SELECTOR);
+}
+
 function optionsControls(fields) {
-  const controls = new Set([
-    ...fields.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])'),
-    ...fields.querySelectorAll('[role="switch"]:not([disabled]), [role="combobox"]:not([disabled])'),
-  ]);
-  return [...controls].filter(control => !control.closest('[hidden], [inert], [aria-disabled="true"]'));
+  return [...fields.querySelectorAll(OPTIONS_CONTROL_SELECTOR)].filter(control =>
+    !control.matches('[disabled], [aria-disabled="true"]') &&
+    !control.closest('[hidden], [inert], [aria-disabled="true"]'),
+  );
+}
+
+function isUsableInvoker(element) {
+  return !!element && element !== document.body && element !== document.documentElement &&
+    element.isConnected !== false && typeof element.focus === 'function';
+}
+
+function findFocusReturnFallback(anchor, composer) {
+  const candidates = [
+    anchor,
+    composer?.querySelector?.('[data-file-path-input], input, textarea'),
+    document.querySelector('[data-page-main-body]'),
+    document.querySelector('main'),
+    ...document.querySelectorAll(INTERACTIVE_CONTROL_SELECTOR),
+  ];
+  for (const element of candidates) {
+    if (!element || element === document.body || element === document.documentElement || !element.isConnected) continue;
+    if (typeof element.focus !== 'function' || element.matches?.('[disabled], [aria-disabled="true"]')) continue;
+    if (element.closest?.('[hidden], [inert], [aria-disabled="true"]')) continue;
+    if (!element.matches?.('button, input, select, textarea, a[href]') && !element.hasAttribute('tabindex')) {
+      element.setAttribute('tabindex', '-1');
+    }
+    return element;
+  }
+  return null;
 }
 
 export function activate(ctx) {
@@ -58,24 +89,35 @@ export function activate(ctx) {
   let marked;
   let dialog;
   let updateOptions;
+  let fallbackInvoker;
   let preferences = readPreferences();
+
+  function ensureFallbackInvoker() {
+    if (fallbackInvoker?.isConnected) return fallbackInvoker;
+    fallbackInvoker = document.createElement('div');
+    fallbackInvoker.tabIndex = -1;
+    fallbackInvoker.setAttribute('data-learnharness-wikipedia-invoker', '');
+    fallbackInvoker.style.cssText = 'position:fixed;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;clip-path:inset(50%);';
+    document.body.append(fallbackInvoker);
+    return fallbackInvoker;
+  }
 
   function openOptions({ anchor = null, route = syncRoute(), composer = null, fromMenu = false } = {}) {
     if (dialog) return;
-    if (fromMenu && anchor) {
+    if (anchor && (fromMenu || anchor.getAttribute?.('aria-expanded') === 'true')) {
       anchor.click(); // close the host paperclip popup before opening the modal
-      anchor.focus(); // host dialog restores focus to the surviving paperclip
-    } else if (anchor?.getAttribute?.('aria-expanded') === 'true') {
-      anchor.click();
-      anchor.focus({ preventScroll: true });
+      anchor.focus({ preventScroll: true }); // host dialog restores focus to the surviving paperclip
+    }
+    const canArm = Boolean(composer && composer.isConnected !== false);
+    if (!canArm && armed?.route === route) {
+      armed = undefined;
+      reconcile();
     }
     // If the action was invoked from body focus (e.g. a controller shortcut),
     // seed a real invoker before openDialog captures the opener.
-    const active = document.activeElement;
-    const hasInvoker = active && typeof active.focus === 'function' && active !== document.body && active !== document.documentElement;
-    if (!hasInvoker) {
-      const fallback = anchor ?? composer?.querySelector?.('[data-file-path-input], input, textarea');
-      if (fallback && typeof fallback.focus === 'function') fallback.focus({ preventScroll: true });
+    if (!isUsableInvoker(document.activeElement)) {
+      const fallback = findFocusReturnFallback(anchor, composer) ?? ensureFallbackInvoker();
+      fallback.focus({ preventScroll: true });
     }
     const openerAtOpen = document.activeElement;
     dialog = ctx.ui.openDialog({
@@ -93,7 +135,14 @@ export function activate(ctx) {
         const hint = doc.createElement('p');
         hint.className = 'lh-wikipedia-options-hint';
         hint.textContent = '↑/↓ move · Enter/Space change · Esc close';
-        root.append(heading, fields, hint);
+        root.append(heading);
+        if (!canArm) {
+          const unavailable = doc.createElement('p');
+          unavailable.className = 'lh-wikipedia-options-unavailable';
+          unavailable.textContent = 'Wikipedia can only be enabled from a message composer. Open options from a chat, Home, or New session.';
+          root.append(unavailable);
+        }
+        root.append(fields, hint);
         container.append(root);
         let rows;
         const publish = () => rows.update(schema());
@@ -105,7 +154,8 @@ export function activate(ctx) {
         };
         const options = values => values.map(value => ({ value: String(value), label: String(value) }));
         const schema = () => ({ rows: [
-          { key: 'enabled', type: 'toggle', label: 'Enable Wikipedia', description: 'Look up sources for your next message. Search terms are sent to Wikipedia.', value: armed?.route === route, onChange(value) {
+          { key: 'enabled', type: 'toggle', label: 'Enable Wikipedia', description: canArm ? 'Look up sources for your next message. Search terms are sent to Wikipedia.' : 'Unavailable without a message composer. Open options from a chat, Home, or New session to enable it.', disabled: !canArm, value: canArm && armed?.route === route, onChange(value) {
+            if (!canArm) return;
             if (syncRoute() !== route) return;
             if (value && !armed) armed = { route, composer };
             if (!value) armed = undefined;
@@ -137,8 +187,7 @@ export function activate(ctx) {
           // Replace body/opener/heading/surface-frame focus, but do not steal
           // focus from another interactive host-dialog control.
           if (active && active !== doc.body && active !== doc.documentElement && active !== openerAtOpen && !inContent) {
-            const interactive = typeof active.matches === 'function' && active.matches('button, input, select, textarea, a[href], [role="button"], [role="switch"], [role="combobox"], [role="menuitem"]');
-            if (interactive) return;
+            if (isInteractiveControl(active)) return;
           }
           initialFocusDone = true;
           list[0].focus({ preventScroll: true });
@@ -315,6 +364,8 @@ export function activate(ctx) {
     dialog = undefined;
     item?.remove();
     marked?.removeAttribute(ARMED);
+    fallbackInvoker?.remove();
+    fallbackInvoker = undefined;
     armed = undefined;
   };
 }

@@ -5,7 +5,8 @@ import { activate } from '../src/main.mjs';
 
 function fixture(t, initialRoute = '/chat/chat_a') {
   const dom = new JSDOM(`<main data-attachment-composer><form><div data-file-path-input contenteditable="true" data-empty="false">Teach me about topology</div><button type="button" data-testid="attach-files" aria-expanded="true">Attach files</button></form></main>
-    <div data-testid="attachment-popup" role="menu"><button role="menuitem">Files</button><button role="menuitem">Folder</button></div>`, { url: 'https://localhost/' });
+    <div data-testid="attachment-popup" role="menu"><button role="menuitem">Files</button><button role="menuitem">Folder</button></div>
+    <div data-page-main-body data-testid="page-main"></div>`, { url: 'https://localhost/' });
   const { window } = dom;
   const previous = { document: globalThis.document, MutationObserver: globalThis.MutationObserver, window: globalThis.window };
   globalThis.window = window;
@@ -103,6 +104,7 @@ function fixture(t, initialRoute = '/chat/chat_a') {
     button(key) { return document.querySelector(`button[data-row-key="${key}"]`); },
     get anchor() { return document.querySelector('button[data-testid="attach-files"]'); },
     get inputField() { return document.querySelector('[data-file-path-input]'); },
+    get pageMain() { return document.querySelector('[data-page-main-body]'); },
     get calls() { return calls; },
     get opener() { return dialogOpener; },
     accept() { accepted(); },
@@ -206,15 +208,25 @@ test('the action seeds the paperclip as opener when body had focus', t => {
   assert.equal(document.activeElement, f.anchor);
 });
 
-test('the action still opens options on a plugin view without a composer', t => {
+test('the action disables arming on a plugin view without a composer and keeps a valid return target', t => {
   const f = fixture(t, '/plugins/learnharness-wikipedia/demo');
   document.querySelector('[data-attachment-composer]').remove();
   document.querySelector('[data-testid="attachment-popup"]').remove();
+  assert.equal(document.activeElement, document.body);
   f.runAction();
   assert.ok(f.row('enabled'));
   assert.equal(f.row('enabled').value, false);
-  assert.equal(document.activeElement, f.button('enabled'));
+  assert.equal(f.row('enabled').disabled, true);
+  assert.equal(f.row('split').disabled, true);
+  assert.equal(f.button('enabled').disabled, true);
+  assert.match(document.querySelector('.lh-wikipedia-options-unavailable').textContent, /message composer/);
+  f.row('enabled').onChange(true);
+  assert.equal(f.row('enabled').value, false);
+  assert.equal(document.querySelector('[data-learnharness-wikipedia-armed]'), null);
+  assert.equal(f.opener, f.pageMain);
+  assert.equal(document.activeElement, f.pageMain);
   f.close();
+  assert.equal(document.activeElement, f.pageMain);
 });
 
 test('the options dialog moves focus with arrows and leaves Enter/Space to native controls', t => {
@@ -276,6 +288,26 @@ test('arming through the keyboard action preserves the next-message attachment r
   assert.ok(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'));
   const prepared = await f.turn();
   assert.equal(prepared.content.text, `${f.input.content.text}\n\n\`${f.paths[0]}\`\n\`\`${f.paths[1]}\`\``);
+  assert.equal(f.calls, 1);
+  f.accept();
+  assert.equal(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'), false);
+});
+
+test('arming through the keyboard action from a new-session draft carries into the fresh session', async t => {
+  const f = fixture(t, '/chat/new');
+  f.anchor.setAttribute('aria-expanded', 'false');
+  assert.equal(document.activeElement, document.body);
+  f.runAction();
+  assert.equal(f.opener, f.anchor);
+  assert.equal(f.row('enabled').value, false);
+  f.row('enabled').onChange(true);
+  f.close();
+  assert.ok(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'));
+  document.querySelector('form').dispatchEvent(new f.window.Event('submit', { bubbles: true }));
+  f.window.sessionStorage.setItem('lh.openingPrompt.chat_a', JSON.stringify({ text: f.input.content.text, attempted: true }));
+  f.setRoute('/chat/chat_a');
+  const prepared = await f.turn();
+  assert.ok(prepared.content.text.includes('Wikipedia'));
   assert.equal(f.calls, 1);
   f.accept();
   assert.equal(f.anchor.hasAttribute('data-learnharness-wikipedia-armed'), false);
