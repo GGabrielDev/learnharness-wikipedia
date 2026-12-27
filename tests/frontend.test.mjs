@@ -278,6 +278,79 @@ test('the options dialog moves focus with arrows and leaves Enter/Space to nativ
   assert.equal(document.activeElement, f.button('enabled'));
 });
 
+test('options traversal skips disabled, hidden, inert, and aria-disabled controls', t => {
+  const f = fixture(t);
+  f.open();
+  f.row('enabled').onChange(true);
+  const fields = document.querySelector('.lh-wikipedia-options-fields');
+  const disabled = document.createElement('button');
+  disabled.disabled = true;
+  disabled.textContent = 'Disabled';
+  const hiddenWrap = document.createElement('div');
+  hiddenWrap.hidden = true;
+  const hiddenButton = document.createElement('button');
+  hiddenButton.textContent = 'Hidden';
+  hiddenWrap.append(hiddenButton);
+  const inertWrap = document.createElement('div');
+  inertWrap.setAttribute('inert', '');
+  const inertButton = document.createElement('button');
+  inertButton.textContent = 'Inert';
+  inertWrap.append(inertButton);
+  const ariaWrap = document.createElement('div');
+  ariaWrap.setAttribute('aria-disabled', 'true');
+  const ariaButton = document.createElement('button');
+  ariaButton.textContent = 'Aria disabled';
+  ariaWrap.append(ariaButton);
+  fields.append(disabled, hiddenWrap, inertWrap, ariaWrap);
+  const send = key => {
+    const event = new f.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+    document.activeElement.dispatchEvent(event);
+    return event;
+  };
+  f.button('split').focus();
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('enabled'));
+  f.button('enabled').focus();
+  send('ArrowDown');
+  assert.equal(document.activeElement, f.button('min'));
+});
+
+test('focus fallback skips disabled, hidden, inert, and aria-disabled controls and makes custom controls tabbable', t => {
+  const f = fixture(t, '/plugins/learnharness-wikipedia/demo');
+  document.querySelector('[data-attachment-composer]').remove();
+  document.querySelector('[data-testid="attachment-popup"]').remove();
+  f.pageMain.setAttribute('hidden', '');
+  const disabled = document.createElement('button');
+  disabled.disabled = true;
+  disabled.textContent = 'Disabled';
+  const hiddenWrap = document.createElement('div');
+  hiddenWrap.hidden = true;
+  const hiddenButton = document.createElement('button');
+  hiddenButton.textContent = 'Hidden';
+  hiddenWrap.append(hiddenButton);
+  const inertWrap = document.createElement('div');
+  inertWrap.setAttribute('inert', '');
+  const inertButton = document.createElement('button');
+  inertButton.textContent = 'Inert';
+  inertWrap.append(inertButton);
+  const ariaWrap = document.createElement('div');
+  ariaWrap.setAttribute('aria-disabled', 'true');
+  const ariaButton = document.createElement('button');
+  ariaButton.textContent = 'Aria disabled';
+  ariaWrap.append(ariaButton);
+  const candidate = document.createElement('div');
+  candidate.setAttribute('role', 'button');
+  candidate.textContent = 'Usable fallback';
+  document.body.append(disabled, hiddenWrap, inertWrap, ariaWrap, candidate);
+  assert.equal(document.activeElement, document.body);
+  f.runAction();
+  assert.equal(f.opener, candidate);
+  assert.equal(candidate.getAttribute('tabindex'), '-1');
+  assert.equal(document.activeElement, candidate);
+  f.close();
+  assert.equal(document.activeElement, candidate);
+});
+
 test('arming through the keyboard action preserves the next-message attachment round trip', async t => {
   const f = fixture(t);
   f.anchor.setAttribute('aria-expanded', 'false');

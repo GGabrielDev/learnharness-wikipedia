@@ -13,6 +13,7 @@ const ARTICLE_COUNTS = COUNTS.slice(0, 5);
 const OPTIONS_NAV_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Home', 'End']);
 const OPTIONS_CONTROL_SELECTOR = 'button, input, select, textarea, [role="switch"], [role="combobox"]';
 const INTERACTIVE_CONTROL_SELECTOR = `${OPTIONS_CONTROL_SELECTOR}, a[href], [role="button"], [role="menuitem"]`;
+const NATIVE_FOCUSABLE_SELECTOR = 'button, input, select, textarea, a[href]';
 
 function readPreferences() {
   try {
@@ -50,16 +51,29 @@ function isInteractiveControl(element) {
   return !!element && typeof element.matches === 'function' && element.matches(INTERACTIVE_CONTROL_SELECTOR);
 }
 
+// One eligibility rule for both keyboard traversal and focus-return lookup.
+function isEligibleControl(element) {
+  return !!element &&
+    element !== document.body && element !== document.documentElement &&
+    element.isConnected !== false &&
+    typeof element.focus === 'function' &&
+    !element.matches?.('[disabled], [aria-disabled="true"]') &&
+    !element.closest?.('[hidden], [inert], [aria-disabled="true"]');
+}
+
 function optionsControls(fields) {
-  return [...fields.querySelectorAll(OPTIONS_CONTROL_SELECTOR)].filter(control =>
-    !control.matches('[disabled], [aria-disabled="true"]') &&
-    !control.closest('[hidden], [inert], [aria-disabled="true"]'),
-  );
+  return [...fields.querySelectorAll(OPTIONS_CONTROL_SELECTOR)].filter(isEligibleControl);
 }
 
 function isUsableInvoker(element) {
-  return !!element && element !== document.body && element !== document.documentElement &&
-    element.isConnected !== false && typeof element.focus === 'function';
+  return isEligibleControl(element);
+}
+
+function ensureFocusableFallback(element) {
+  if (!element.matches?.(NATIVE_FOCUSABLE_SELECTOR) && !element.hasAttribute('tabindex')) {
+    element.setAttribute('tabindex', '-1');
+  }
+  return element;
 }
 
 function findFocusReturnFallback(anchor, composer) {
@@ -71,15 +85,18 @@ function findFocusReturnFallback(anchor, composer) {
     ...document.querySelectorAll(INTERACTIVE_CONTROL_SELECTOR),
   ];
   for (const element of candidates) {
-    if (!element || element === document.body || element === document.documentElement || !element.isConnected) continue;
-    if (typeof element.focus !== 'function' || element.matches?.('[disabled], [aria-disabled="true"]')) continue;
-    if (element.closest?.('[hidden], [inert], [aria-disabled="true"]')) continue;
-    if (!element.matches?.('button, input, select, textarea, a[href]') && !element.hasAttribute('tabindex')) {
-      element.setAttribute('tabindex', '-1');
-    }
-    return element;
+    if (!isEligibleControl(element)) continue;
+    return ensureFocusableFallback(element);
   }
   return null;
+}
+
+function composerAnchors() {
+  return [...document.querySelectorAll(`${COMPOSER} ${ANCHOR}:not([aria-disabled="true"])`)];
+}
+
+function nearestComposer(element) {
+  return element && typeof element.closest === 'function' ? element.closest(COMPOSER) : null;
 }
 
 export function activate(ctx) {
@@ -240,11 +257,10 @@ export function activate(ctx) {
   function openOptionsFromAction() {
     if (dialog) return;
     const route = syncRoute();
-    const anchors = [...document.querySelectorAll(`${COMPOSER} ${ANCHOR}:not([aria-disabled="true"])`)];
-    const active = document.activeElement;
-    const activeComposer = active && typeof active.closest === 'function' ? active.closest(COMPOSER) : null;
-    const anchor = anchors.find(button => button.closest(COMPOSER) === activeComposer) ?? anchors[0] ?? null;
-    const composer = anchor?.closest(COMPOSER) ?? activeComposer ?? document.querySelector(COMPOSER) ?? null;
+    const anchors = composerAnchors();
+    const activeComposer = nearestComposer(document.activeElement);
+    const anchor = anchors.find(button => nearestComposer(button) === activeComposer) ?? anchors[0] ?? null;
+    const composer = nearestComposer(anchor) ?? activeComposer ?? document.querySelector(COMPOSER) ?? null;
     openOptions({ anchor, route, composer });
   }
 
@@ -281,7 +297,7 @@ export function activate(ctx) {
   function reconcile() {
     if (ctx.signal.aborted) return;
     const route = syncRoute();
-    const anchors = [...document.querySelectorAll(`${COMPOSER} ${ANCHOR}:not([aria-disabled="true"])`)];
+    const anchors = composerAnchors();
     const anchor = anchors.find(button => button.getAttribute('aria-expanded') === 'true');
     const selectedAnchor = armed?.route === route ? anchors.find(button => !OPENING_DRAFT(route) || button.closest(COMPOSER) === armed.composer) : undefined;
     if (marked !== selectedAnchor) {
@@ -305,7 +321,7 @@ export function activate(ctx) {
       item.textContent = 'Wikipedia…';
       item.addEventListener('click', () => {
         const current = syncRoute();
-        const composer = anchor.closest(COMPOSER);
+        const composer = nearestComposer(anchor);
         if (current !== route || !composer || !anchor.isConnected || anchor.getAttribute('aria-expanded') !== 'true') return;
         openOptions({ anchor, route, composer, fromMenu: true });
       });
