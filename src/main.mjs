@@ -1,18 +1,11 @@
-import {
-  MENU,
-  COMPOSER,
-  isEligibleControl,
-  isInteractiveControl,
-  findFocusReturnFallback,
-  optionsControls,
-  composerAnchors,
-  nearestComposer,
-  resolveComposerContext,
-} from './dom-support.mjs';
-
 // LearnHarness 0.7.0 compatibility adapter: the public SDK has no paperclip
 // contribution point. Host DOM selectors are confined to the desktop
 // paperclip/composer compatibility adapter and its opener lookup.
+const MENU = '[data-testid="attachment-popup"][role="menu"]';
+const COMPOSER = '[data-attachment-composer]';
+const OPTIONS_CONTROL_SELECTOR = 'button, input, select, textarea, [role="switch"], [role="combobox"]';
+const INTERACTIVE_CONTROL_SELECTOR = `${OPTIONS_CONTROL_SELECTOR}, a[href], [role="button"], [role="menuitem"]`;
+const NATIVE_FOCUSABLE_SELECTOR = 'button, input, select, textarea, a[href]';
 const ARMED = 'data-learnharness-wikipedia-armed';
 const OPENING_DRAFT = path => path === '/' || path === '/chat/new';
 const CHAT_ROUTE = /^\/chat\/([^/]+)$/;
@@ -20,6 +13,63 @@ const SETTINGS_KEY = 'learnharness-wikipedia.preferences';
 const COUNTS = Array.from({ length: 10 }, (_, index) => index + 1);
 const ARTICLE_COUNTS = COUNTS.slice(0, 5);
 const OPTIONS_NAV_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Home', 'End']);
+
+function isInteractiveControl(element) {
+  return !!element && typeof element.matches === 'function' && element.matches(INTERACTIVE_CONTROL_SELECTOR);
+}
+
+// One eligibility rule for keyboard traversal, options controls, and focus-return lookup.
+function isEligibleControl(element) {
+  return !!element &&
+    element !== document.body && element !== document.documentElement &&
+    element.isConnected !== false &&
+    typeof element.focus === 'function' &&
+    !element.matches?.('[disabled], [aria-disabled="true"]') &&
+    !element.closest?.('[hidden], [inert], [aria-disabled="true"]');
+}
+
+function optionsControls(fields) {
+  return [...fields.querySelectorAll(OPTIONS_CONTROL_SELECTOR)].filter(isEligibleControl);
+}
+
+function ensureFocusableFallback(element) {
+  if (!element.matches?.(NATIVE_FOCUSABLE_SELECTOR) && !element.hasAttribute('tabindex')) {
+    element.setAttribute('tabindex', '-1');
+  }
+  return element;
+}
+
+function findFocusReturnFallback(anchor, composer) {
+  const candidates = [
+    anchor,
+    composer?.querySelector?.('[data-file-path-input], input, textarea'),
+    document.querySelector('[data-page-main-body]'),
+    document.querySelector('main'),
+    ...document.querySelectorAll(INTERACTIVE_CONTROL_SELECTOR),
+  ];
+  for (const element of candidates) {
+    if (!isEligibleControl(element)) continue;
+    return ensureFocusableFallback(element);
+  }
+  return null;
+}
+
+function composerAnchors() {
+  return [...document.querySelectorAll(`${COMPOSER} [data-testid="attach-files"]:not([aria-disabled="true"])`)];
+}
+
+function nearestComposer(element) {
+  return element && typeof element.closest === 'function' ? element.closest(COMPOSER) : null;
+}
+
+/** Resolve the action's active composer/anchor pair once for both open and reconcile paths. */
+function resolveComposerContext() {
+  const anchors = composerAnchors();
+  const activeComposer = nearestComposer(document.activeElement);
+  const anchor = anchors.find(button => nearestComposer(button) === activeComposer) ?? anchors[0] ?? null;
+  const composer = nearestComposer(anchor) ?? activeComposer ?? document.querySelector(COMPOSER) ?? null;
+  return { anchors, anchor, composer };
+}
 
 function readPreferences() {
   try {
