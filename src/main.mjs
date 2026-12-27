@@ -1,14 +1,75 @@
 // LearnHarness 0.7.0 compatibility adapter: the public SDK has no paperclip
-// contribution point. Only the menu widget uses host DOM selectors.
-const ANCHOR = 'button[data-testid="attach-files"]';
+// contribution point. Host DOM selectors are confined to the desktop
+// paperclip/composer compatibility adapter and its opener lookup.
 const MENU = '[data-testid="attachment-popup"][role="menu"]';
 const COMPOSER = '[data-attachment-composer]';
+const OPTIONS_CONTROL_SELECTOR = 'button, input, select, textarea, [role="switch"], [role="combobox"]';
+const INTERACTIVE_CONTROL_SELECTOR = `${OPTIONS_CONTROL_SELECTOR}, a[href], [role="button"], [role="menuitem"]`;
+const NATIVE_FOCUSABLE_SELECTOR = 'button, input, select, textarea, a[href]';
 const ARMED = 'data-learnharness-wikipedia-armed';
 const OPENING_DRAFT = path => path === '/' || path === '/chat/new';
 const CHAT_ROUTE = /^\/chat\/([^/]+)$/;
 const SETTINGS_KEY = 'learnharness-wikipedia.preferences';
 const COUNTS = Array.from({ length: 10 }, (_, index) => index + 1);
 const ARTICLE_COUNTS = COUNTS.slice(0, 5);
+const OPTIONS_NAV_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Home', 'End']);
+
+function isInteractiveControl(element) {
+  return !!element && typeof element.matches === 'function' && element.matches(INTERACTIVE_CONTROL_SELECTOR);
+}
+
+// One eligibility rule for keyboard traversal, options controls, and focus-return lookup.
+function isEligibleControl(element) {
+  return !!element &&
+    element !== document.body && element !== document.documentElement &&
+    element.isConnected !== false &&
+    typeof element.focus === 'function' &&
+    !element.matches?.('[disabled], [aria-disabled="true"]') &&
+    !element.closest?.('[hidden], [inert], [aria-disabled="true"]');
+}
+
+function optionsControls(fields) {
+  return [...fields.querySelectorAll(OPTIONS_CONTROL_SELECTOR)].filter(isEligibleControl);
+}
+
+function ensureFocusableFallback(element) {
+  if (!element.matches?.(NATIVE_FOCUSABLE_SELECTOR) && !element.hasAttribute('tabindex')) {
+    element.setAttribute('tabindex', '-1');
+  }
+  return element;
+}
+
+function findFocusReturnFallback(anchor, composer) {
+  const candidates = [
+    anchor,
+    composer?.querySelector?.('[data-file-path-input], input, textarea'),
+    document.querySelector('[data-page-main-body]'),
+    document.querySelector('main'),
+    ...document.querySelectorAll(INTERACTIVE_CONTROL_SELECTOR),
+  ];
+  for (const element of candidates) {
+    if (!isEligibleControl(element)) continue;
+    return ensureFocusableFallback(element);
+  }
+  return null;
+}
+
+function composerAnchors() {
+  return [...document.querySelectorAll(`${COMPOSER} [data-testid="attach-files"]:not([aria-disabled="true"])`)];
+}
+
+function nearestComposer(element) {
+  return element && typeof element.closest === 'function' ? element.closest(COMPOSER) : null;
+}
+
+/** Resolve the action's active composer/anchor pair once for both open and reconcile paths. */
+function resolveComposerContext() {
+  const anchors = composerAnchors();
+  const activeComposer = nearestComposer(document.activeElement);
+  const anchor = anchors.find(button => nearestComposer(button) === activeComposer) ?? anchors[0] ?? null;
+  const composer = nearestComposer(anchor) ?? activeComposer ?? document.querySelector(COMPOSER) ?? null;
+  return { anchors, anchor, composer };
+}
 
 function readPreferences() {
   try {
@@ -49,21 +110,61 @@ export function activate(ctx) {
   let marked;
   let dialog;
   let updateOptions;
+  let fallbackInvoker;
   let preferences = readPreferences();
 
-  function openOptions(anchor, route, composer) {
+  function ensureFallbackInvoker() {
+    if (fallbackInvoker?.isConnected) return fallbackInvoker;
+    fallbackInvoker = document.createElement('div');
+    fallbackInvoker.tabIndex = -1;
+    fallbackInvoker.setAttribute('data-learnharness-wikipedia-invoker', '');
+    fallbackInvoker.style.cssText = 'position:fixed;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;clip-path:inset(50%);';
+    document.body.append(fallbackInvoker);
+    return fallbackInvoker;
+  }
+
+  function openOptions({ anchor = null, route = syncRoute(), composer = null, fromMenu = false } = {}) {
     if (dialog) return;
-    anchor.click(); // close the host paperclip popup before opening the modal
-    anchor.focus(); // host dialog restores focus to the surviving paperclip
+    if (anchor && (fromMenu || anchor.getAttribute?.('aria-expanded') === 'true')) {
+      anchor.click(); // close the host paperclip popup before opening the modal
+      anchor.focus({ preventScroll: true }); // host dialog restores focus to the surviving paperclip
+    }
+    const canArm = Boolean(composer && composer.isConnected !== false);
+    if (!canArm && armed?.route === route) {
+      armed = undefined;
+      reconcile();
+    }
+    // If the action was invoked from body focus (e.g. a controller shortcut),
+    // seed a real invoker before openDialog captures the opener.
+    if (!isEligibleControl(document.activeElement)) {
+      const fallback = findFocusReturnFallback(anchor, composer) ?? ensureFallbackInvoker();
+      fallback.focus({ preventScroll: true });
+    }
+    const openerAtOpen = document.activeElement;
     dialog = ctx.ui.openDialog({
       title: 'Wikipedia',
       onClose() { dialog = undefined; },
       content(container, signal) {
-        const heading = document.createElement('h2');
+        const doc = container.ownerDocument;
+        const root = doc.createElement('div');
+        root.className = 'lh-wikipedia-options';
+        const heading = doc.createElement('h2');
         heading.className = 'lh-wikipedia-dialog-title';
         heading.textContent = 'Wikipedia';
-        const fields = document.createElement('div');
-        container.append(heading, fields);
+        const fields = doc.createElement('div');
+        fields.className = 'lh-wikipedia-options-fields';
+        const hint = doc.createElement('p');
+        hint.className = 'lh-wikipedia-options-hint';
+        hint.textContent = '↑/↓ move · Enter/Space change · Esc close';
+        root.append(heading);
+        if (!canArm) {
+          const unavailable = doc.createElement('p');
+          unavailable.className = 'lh-wikipedia-options-unavailable';
+          unavailable.textContent = 'Wikipedia can only be enabled from a message composer. Open options from a chat, Home, or New session.';
+          root.append(unavailable);
+        }
+        root.append(fields, hint);
+        container.append(root);
         let rows;
         const publish = () => rows.update(schema());
         const set = patch => {
@@ -74,7 +175,8 @@ export function activate(ctx) {
         };
         const options = values => values.map(value => ({ value: String(value), label: String(value) }));
         const schema = () => ({ rows: [
-          { key: 'enabled', type: 'toggle', label: 'Enable Wikipedia', description: 'Look up sources for your next message. Search terms are sent to Wikipedia.', value: armed?.route === route, onChange(value) {
+          { key: 'enabled', type: 'toggle', label: 'Enable Wikipedia', description: canArm ? 'Look up sources for your next message. Search terms are sent to Wikipedia.' : 'Unavailable without a message composer. Open options from a chat, Home, or New session to enable it.', disabled: !canArm, value: canArm && armed?.route === route, onChange(value) {
+            if (!canArm) return;
             if (syncRoute() !== route) return;
             if (value && !armed) armed = { route, composer };
             if (!value) armed = undefined;
@@ -88,12 +190,79 @@ export function activate(ctx) {
         ].map(row => row.key === 'enabled' ? row : { ...row, disabled: armed?.route !== route }) });
         rows = ctx.ui.mountSettingsRows(fields, schema(), { signal });
         updateOptions = publish;
-        return () => {
+
+        let initialFocusDone = false;
+        let timer;
+        let disposed = false;
+        const controls = () => optionsControls(fields);
+        const focusFirstControl = () => {
+          if (disposed || signal.aborted || initialFocusDone) return;
+          const list = controls();
+          if (!list.length) return;
+          const active = doc.activeElement;
+          const inContent = !!active && root.contains(active);
+          if (inContent && list.some(control => control === active || control.contains(active))) {
+            initialFocusDone = true;
+            return;
+          }
+          // Replace body/opener/heading/surface-frame focus, but do not steal
+          // focus from another interactive host-dialog control.
+          if (active && active !== doc.body && active !== doc.documentElement && active !== openerAtOpen && !inContent) {
+            if (isInteractiveControl(active)) return;
+          }
+          initialFocusDone = true;
+          list[0].focus({ preventScroll: true });
+        };
+        const scheduleInitialFocus = () => {
+          if (disposed || signal.aborted || initialFocusDone || timer !== undefined) return;
+          timer = setTimeout(() => { timer = undefined; focusFirstControl(); }, 0);
+        };
+        const observer = new MutationObserver(() => { focusFirstControl(); });
+        observer.observe(fields, { childList: true, subtree: true });
+        const onKeyDown = event => {
+          if (disposed || signal.aborted || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !OPTIONS_NAV_KEYS.has(event.key)) return;
+          const target = event.target;
+          if (!target || typeof target.closest !== 'function' || !root.contains(target)) return;
+          if (target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+          const list = controls();
+          if (!list.length) return;
+          const index = list.findIndex(control => control === target || control.contains(target));
+          let next;
+          if (event.key === 'Home') next = 0;
+          else if (event.key === 'End') next = list.length - 1;
+          else if (event.key === 'ArrowDown') next = index < 0 ? 0 : (index + 1) % list.length;
+          else next = index < 0 ? list.length - 1 : (index - 1 + list.length) % list.length;
+          event.preventDefault();
+          event.stopPropagation();
+          initialFocusDone = true;
+          list[next].focus({ preventScroll: true });
+        };
+        root.addEventListener('keydown', onKeyDown);
+        const cleanup = () => {
+          if (disposed) return;
+          disposed = true;
+          if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+          observer.disconnect();
+          root.removeEventListener('keydown', onKeyDown);
+          signal.removeEventListener('abort', cleanup);
           if (updateOptions === publish) updateOptions = undefined;
           rows.dispose();
+          root.remove();
         };
+        signal.addEventListener('abort', cleanup, { once: true });
+        scheduleInitialFocus();
+        focusFirstControl();
+        return cleanup;
       },
     }, { signal: ctx.signal });
+  }
+
+  function openOptionsFromAction() {
+    if (dialog) return;
+    const route = syncRoute();
+    const { anchor, composer } = resolveComposerContext();
+    openOptions({ anchor, route, composer });
   }
 
   function syncRoute() {
@@ -129,7 +298,7 @@ export function activate(ctx) {
   function reconcile() {
     if (ctx.signal.aborted) return;
     const route = syncRoute();
-    const anchors = [...document.querySelectorAll(`${COMPOSER} ${ANCHOR}:not([aria-disabled="true"])`)];
+    const anchors = composerAnchors();
     const anchor = anchors.find(button => button.getAttribute('aria-expanded') === 'true');
     const selectedAnchor = armed?.route === route ? anchors.find(button => !OPENING_DRAFT(route) || button.closest(COMPOSER) === armed.composer) : undefined;
     if (marked !== selectedAnchor) {
@@ -153,9 +322,9 @@ export function activate(ctx) {
       item.textContent = 'Wikipedia…';
       item.addEventListener('click', () => {
         const current = syncRoute();
-        const composer = anchor.closest(COMPOSER);
+        const composer = nearestComposer(anchor);
         if (current !== route || !composer || !anchor.isConnected || anchor.getAttribute('aria-expanded') !== 'true') return;
-        openOptions(anchor, route, composer);
+        openOptions({ anchor, route, composer, fromMenu: true });
       });
       menu.append(item);
     }
@@ -188,6 +357,15 @@ export function activate(ctx) {
     },
   });
 
+  const unregisterAction = typeof ctx.registerAction === 'function'
+    ? ctx.registerAction({
+      id: 'open-options',
+      name: 'Wikipedia options',
+      shortcut: { scope: 'app', defaultBinding: 'alt+shift+w' },
+      run() { openOptionsFromAction(); },
+    })
+    : () => {};
+
   const observer = new MutationObserver(reconcile);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
   document.addEventListener('submit', recordLaunch, true);
@@ -198,10 +376,13 @@ export function activate(ctx) {
     document.removeEventListener('submit', recordLaunch, true);
     document.removeEventListener('keydown', recordLaunch, true);
     unregister();
+    unregisterAction();
     dialog?.dispose();
     dialog = undefined;
     item?.remove();
     marked?.removeAttribute(ARMED);
+    fallbackInvoker?.remove();
+    fallbackInvoker = undefined;
     armed = undefined;
   };
 }
